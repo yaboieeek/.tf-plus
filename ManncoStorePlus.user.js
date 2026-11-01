@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ManncoStore+
 // @namespace    https://steamcommunity.com/profiles/76561198967088046
-// @version      2.2.1
+// @version      2.2.2
 // @description  Adds backpack.tf stat page button for unusuals | Replaces sc links with bptf history | Deal calculator
 // @author       eeek
 // @match        https://mannco.store/*
@@ -35,7 +35,7 @@ const schemaURL = `https://schema.autobot.tf/schema`;
 
 const LINKS = {
     BP: ({ name, priceIndex }) =>
-        `https://backpack.tf/stats/Unusual/${encodeURIComponent(name)}/Tradable/Craftable/${priceIndex}`,
+    `https://backpack.tf/stats/Unusual/${encodeURIComponent(name)}/Tradable/Craftable/${priceIndex}`,
 };
 
 const style = `
@@ -49,6 +49,8 @@ ${SELECTORS.ITEM_INFO.SELF} {
 }
 
 .mannco-tfplus-calc {
+    display: flex;
+    flex-direction: column;
     margin-top: .5rem;
     padding-top: .5rem;
     font-size: .875rem;
@@ -91,10 +93,21 @@ ${SELECTORS.ITEM_INFO.SELF} {
     background-color: rgba(255,255,255,.1);
 }
 .mannco-tfplus-calc-input {
+    align-self: start;
     display: flex;
     gap: .35rem;
     margin-top: .5rem;
+    width: 50%;
 }
+.mannco-tfplus-calc-input::before {
+    content: "$";
+    display: inline-flex;
+    align-items: center;
+    opacity: .7;
+    margin-right: .35rem;
+    font-size: 30px;
+}
+
 .mannco-tfplus-calc-input input {
     flex: 1 1 auto;
     min-width: 0;
@@ -103,7 +116,7 @@ ${SELECTORS.ITEM_INFO.SELF} {
     color: inherit;
     border-radius: .25rem;
     padding: .25rem .4rem;
-    font-size: .8rem;
+    font-size: 28px;
 }
 .mannco-tfplus-calc-input button {
     background: rgba(255,255,255,.12);
@@ -310,16 +323,19 @@ function formatKeys(v) {
 }
 
 function readPriceFromCard($card) {
+    // Prefer the actual "X each" price element
     const $each = $card.querySelector(SELECTORS.PRICE_EACH);
     if ($each) {
         const v = parseMoney($each.innerText);
         if (v !== null) return v;
     }
-    const m = $card.innerText.match(/\$\s?\d+(?:[.,]\d+)?/);
+
+        const clone = $card.cloneNode(true);
+    clone.querySelectorAll('.mannco-tfplus-calc').forEach((el) => el.remove());
+    const m = clone.innerText.match(/\$\s?\d+(?:[.,]\d+)?/);
     if (m) return parseMoney(m[0]);
     return null;
 }
-
 function buildCalculatorUI($card, price, keyPrice) {
     const $wrap = document.createElement('div');
     $wrap.className = 'mannco-tfplus-calc';
@@ -341,15 +357,16 @@ function buildCalculatorUI($card, price, keyPrice) {
         const $inputWrap = document.createElement('div');
         $inputWrap.className = 'mannco-tfplus-calc-input';
         const $input = document.createElement('input');
-        $input.type = 'number';
-        $input.min = '0';
-        $input.step = '0.01';
-        $input.placeholder = 'Desired price (USD)';
-        const $btn = document.createElement('button');
-        $btn.type = 'button';
-        $btn.textContent = 'Calc';
+
+        // Use text + inputmode=decimal so the browser does NOT reject partial
+        // values like "1." or "209." mid-typing (Firefox type=number+step bug).
+        $input.type = 'text';
+        $input.inputMode = 'decimal';
+        $input.autocomplete = 'off';
+        $input.spellcheck = false;
+        $input.placeholder = 'Price';
         $inputWrap.appendChild($input);
-        $inputWrap.appendChild($btn);
+
         $wrap.appendChild($inputWrap);
 
         const $results = document.createElement('div');
@@ -358,11 +375,14 @@ function buildCalculatorUI($card, price, keyPrice) {
 
         const render = () => {
             $results.innerHTML = '';
-            const v = parseMoney($input.value);
+            const raw = $input.value.trim();
+            // Allow intermediate states like "", ".", "1.", "1.5" — only
+            // render when the string parses to a positive number.
+            if (raw === '' || raw === '.') return;
+            const v = parseMoney(raw);
             if (v === null) return;
             renderCalcRows($results, v, keyPrice);
         };
-        $btn.addEventListener('click', render);
         $input.addEventListener('input', render);
 
         return $wrap;
@@ -490,10 +510,10 @@ function addHistoryButtonsForIndividualItems() {
         // Idempotent re-check across whole listing block
         const $actions = $e.parentElement;
         const already = $actions
-            ? [...$actions.querySelectorAll('a.eeekwashere')].some(
-                  (a) => a.getAttribute('href') === expectedHref
-              )
-            : false;
+        ? [...$actions.querySelectorAll('a.eeekwashere')].some(
+            (a) => a.getAttribute('href') === expectedHref
+        )
+        : false;
         if (already) return;
 
         const $b = document.createElement('a');
