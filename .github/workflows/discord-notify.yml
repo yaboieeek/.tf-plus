@@ -33,6 +33,29 @@ jobs:
           BRANCH_NAME="${{ github.ref_name }}"
           AUTHOR_NAME="${{ github.actor }}"
 
+          # The whole commit message (subject + body) and the real commit time.
+          # These were referenced below but never set, so the embed description
+          # always came out empty.
+          COMMIT_MESSAGE_RAW=$(git log -1 --pretty=%B)
+          COMMIT_TIMESTAMP=$(git log -1 --pretty=%cI)
+
+          FIRST_LINE="${COMMIT_MESSAGE_RAW%%$'\n'*}"
+          RAW_BODY=""
+          if [[ "$COMMIT_MESSAGE_RAW" == *$'\n'* ]]; then
+            RAW_BODY="${COMMIT_MESSAGE_RAW#*$'\n'}"
+          fi
+
+          # Make the commit body render as Markdown inside a Discord embed:
+          #   - drop the blank line(s) after the subject
+          #   - '#' headings are not rendered inside embeds -> use a bold line
+          #   - GitHub task lists -> checkbox glyphs
+          # Everything else (bold, italics, code, lists, quotes, links) is kept as-is.
+          BODY=$(printf '%s' "$RAW_BODY" | sed -E \
+            -e '/./,$!d' \
+            -e 's/^#{1,6}[[:space:]]+(.*[^[:space:]])[[:space:]]*$/**\1**/' \
+            -e 's/^([[:space:]]*)[-*][[:space:]]+\[ \][[:space:]]+/\1- ☐ /' \
+            -e 's/^([[:space:]]*)[-*][[:space:]]+\[[xX]\][[:space:]]+/\1- ☑ /')
+
           for file_path in "${FILES_ARRAY[@]}"; do
 
             if [[ -n "$file_path" ]]; then
@@ -49,13 +72,15 @@ jobs:
 
               if [[ "${{ github.event_name }}" == "push" ]]; then
 
-                FIRST_LINE=$(echo "$COMMIT_MESSAGE_RAW" | head -n1)
-                REST=$(echo "$COMMIT_MESSAGE_RAW" | tail -n+2)
-
                 DESCRIPTION="**$FIRST_LINE**"
 
-                if [[ -n "$REST" ]]; then
-                  DESCRIPTION+=$'\n\n'"$REST"
+                if [[ -n "$BODY" ]]; then
+                  DESCRIPTION+=$'\n\n'"$BODY"
+                fi
+
+                # Discord caps an embed description at 4096 characters.
+                if (( ${#DESCRIPTION} > 4096 )); then
+                  DESCRIPTION="${DESCRIPTION:0:4093}..."
                 fi
 
                 TIMESTAMP="$COMMIT_TIMESTAMP"
