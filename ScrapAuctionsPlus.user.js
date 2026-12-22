@@ -8,7 +8,8 @@
 // @match        https://scrap.tf/inventory*
 // @match        https://scrap.tf/deposit*
 // @updateURL https://github.com/yaboieeek/.tf-plus/raw/refs/heads/main/ScrapAuctionsPlus.user.js
-// @downloadURL https://github.com/yaboieeek/.tf-plus/raw/refs/heads/main/ScrapAuctionsPlus.user.js// @icon         https://www.google.com/s2/favicons?sz=64&domain=scrap.tf
+// @downloadURL https://github.com/yaboieeek/.tf-plus/raw/refs/heads/main/ScrapAuctionsPlus.user.js
+// @icon         https://www.google.com/s2/favicons?sz=64&domain=scrap.tf
 // @grant        GM_info
 // @grant        GM_getValue
 // @grant        GM_setValue
