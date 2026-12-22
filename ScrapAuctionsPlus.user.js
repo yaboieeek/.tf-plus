@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         ScrapAuctions+
 // @namespace    https://discord.gg/jygnfCRjna <<< for more of my scripts/announcements/suggestions
-// @version      2.4.3
+// @version      2.5.0
 // @description  it adds cool buttons
 // @author       eeek
 // @match        https://scrap.tf/auctions*
+// @match        https://scrap.tf/inventory*
+// @match        https://scrap.tf/deposit*
 // @updateURL https://github.com/yaboieeek/.tf-plus/raw/refs/heads/main/ScrapAuctionsPlus.user.js
 // @downloadURL https://github.com/yaboieeek/.tf-plus/raw/refs/heads/main/ScrapAuctionsPlus.user.js// @icon         https://www.google.com/s2/favicons?sz=64&domain=scrap.tf
 // @grant        GM_info
@@ -101,7 +103,9 @@ const verifyAndUpdateLinks = () => {
 const AVAILABLE_LINKS = verifyAndUpdateLinks();
 
 
-const defStyle = document.querySelector('.form-control').style.border;
+// The border the pulsed fields are restored to. Not every page we match has a
+// .form-control, and a missing one must not take the whole script down.
+const defStyle = document.querySelector('.form-control')?.style.border ?? '';
 
 const index = {
     key: '5021',
@@ -109,6 +113,50 @@ const index = {
     rec: '5001',
     ref: '5002',
 }
+
+// Scrap denomination of every metal item. Keys are deliberately missing: they are
+// counted, never valued, because the site's `data-item-value` for a key (687) is a
+// ref-equivalent and not a scrap denomination.
+const METAL_SCRAP_VALUE = {
+    [index.ref]: 9,
+    [index.rec]: 3,
+    [index.scrap]: 1
+}
+
+// One entry per page the quick add UI can live on.
+// `host`    - the site element our widget is placed above. Its parent is the site's own
+//             inventory panel, so the widget joins the panel without the site's markup
+//             being touched at all.
+// `grid`    - the container holding the selectable items
+// `action`  - what the selection is for on that page
+// `maxItems`- fallback selection cap, used only when the site does not expose one
+const PAGE_CONFIGS = {
+    auction: {
+        host: '#reverse-body',
+        grid: SELECTORS.TARGET_INDICATOR,
+        action: 'Bid',
+        maxItems: 200
+    },
+    inventory: {
+        host: '#reverse-body',
+        grid: SELECTORS.TARGET_INDICATOR,
+        action: 'Withdraw',
+        maxItems: 5000
+    },
+    deposit: {
+        host: '#reverse-body',
+        grid: SELECTORS.TARGET_INDICATOR,
+        action: 'Deposit',
+        maxItems: 10
+    }
+}
+
+// /auctions/<name> paths that are not a single auction. They have no item grid.
+const AUCTION_SUBPAGES = ['create', 'joined', 'won', 'mine'];
+
+// Marks the nodes we insert ourselves, so a re-init can remove exactly those and
+// leave the site's own markup alone.
+const UI_NODE_CLASS = 'scrap-plus-quickadd';
 
 const MIN_COLOR = 100; //min value of a color that will be used for creating a profile picture background (over the middle since we need it bright)
 
@@ -951,10 +999,14 @@ class FiltersUI {
 ////////////////////////SPECIFIC AUCTION CLASSES /////////////////
 
 class SelectionUI {
-    constructor() {
-        this.globalKeyPriceInScrap =
-            this.target = document.querySelector(SELECTORS.TARGET_HEADER);
+    constructor(config) {
+        this.config = config;
+        // The site element our widget is placed above. Its parent is the site's own
+        // inventory panel - we join that panel and never restyle the site.
+        this.host = document.querySelector(config.host);
+        this.target = this.host ? this.host.parentElement : null;
         this.inventoryController = null;
+        this.statusElement = null;
         this.maxCurrencies = {
             keys: 0,
             ref: 0,
@@ -964,21 +1016,71 @@ class SelectionUI {
     }
 
     async init() {
-        this._cleanTARGET_HEADER();
+        if (!this.host) {
+            console.log(`[ScrapAuctions+] No container for the quick add UI (${this.config.host}).`);
+            return;
+        }
+        this._teardown();
+        this._cleanOurNodes();
         this._createKeyRefFields();
         this._createButtons();
+        this._createStatusLine();
+        this._createTotalReadout();
+        this._chainOnMove();
         this._blockUI();
-        await this._waitForInventoryLoad();
+        const loaded = await this._waitForInventoryLoad();
         this._unblockUI();
-        this.inventoryController = new InventoryController(document.querySelector('#user-bp-440'));
-        this._getMaxCurrencies();
-        this._setupInputsHandlers();
+        if (!loaded) {
+            // The grid is not here yet. Say so, but keep watching: on the auction page
+            // the grid only appears once the user opens the bid panel.
+            this._showMessage('Could not load the item grid yet. Open the panel and the quick add will start working.');
+            this._watchForInventory();
+            return;
+        }
+        this._attachInventory();
     }
 
-    // We're removing rudimentary game selection as you can't bid anything that is not from TF
-    _cleanTARGET_HEADER() {
-        this.target.style = 'display: flex; justify-content: center';
-        [...this.target.children].forEach(c => c.remove());
+    // Mounts the controller once the grid is there. Kept separate so the late-arriving
+    // grid can use exactly the same path.
+    _attachInventory() {
+        this.inventoryController = new InventoryController(this.config);
+        this._getMaxCurrencies();
+        this._setupInputsHandlers();
+        this._updateTotal();
+    }
+
+    // Keeps watching for the grid after the initial wait timed out. The watcher is
+    // cleared as soon as the grid is there, so no timer is left behind.
+    _watchForInventory() {
+        this._clearInventoryWatcher();
+        this.inventoryWatcher = setInterval(() => {
+            if (!this._gridIsReady()) return;
+            this._clearInventoryWatcher();
+            this._unblockUI();
+            this._attachInventory();
+        }, 1000);
+    }
+
+    _clearInventoryWatcher() {
+        if (!this.inventoryWatcher) return;
+        clearInterval(this.inventoryWatcher);
+        this.inventoryWatcher = null;
+    }
+
+    _gridIsReady() {
+        const target = document.querySelector(this.config.grid);
+        return !!target && !target.querySelector('p') && !target.querySelector('h4');
+    }
+
+    // Puts one of our nodes into the site's panel, directly above the item grid.
+    _mount(node) {
+        this.host.parentElement.insertBefore(node, this.host);
+    }
+
+    // We only ever remove the nodes we inserted ourselves; the site's own markup is
+    // left exactly as it was.
+    _cleanOurNodes() {
+        this.target.querySelectorAll(`.${UI_NODE_CLASS}`).forEach(node => node.remove());
     }
 
     _createKeyRefFields() {
@@ -990,15 +1092,110 @@ class SelectionUI {
         ];
         keyField.className = 'form-control keys-input';
         refField.className = 'form-control ref-input';
+        keyField.dataset.role = 'keys';
+        refField.dataset.role = 'ref';
 
         keyField.placeholder = 'Keys...';
         refField.placeholder = 'Ref...'
 
         currencyInputsContainer.style = ' width: 30%;  padding: 1rem 0px;  display: flex;  gap: 0.5rem;';
         currencyInputsContainer.append(keyField, refField);
-        this.target.append(currencyInputsContainer);
+        currencyInputsContainer.classList.add(UI_NODE_CLASS);
+        this._mount(currencyInputsContainer);
 
         this.uiContainer = currencyInputsContainer;
+    }
+
+    _createStatusLine() {
+        const status = document.createElement('div');
+        // The site's own idiom for an inline error: `text-danger` is what scrap.tf
+        // uses for "No Bids, minimum:" and for the withdraw warnings, and `hidden` is
+        // the site's hidden state. No inline styling of our own.
+        status.className = `text-danger ${UI_NODE_CLASS} hidden`;
+        this._mount(status);
+
+        this.statusElement = status;
+    }
+
+    _showMessage(text) {
+        console.log(`[ScrapAuctions+] ${text}`);
+        if (this.statusElement) {
+            this.statusElement.textContent = text;
+            this.statusElement.classList.remove('hidden');
+        }
+        if (typeof ScrapTF !== 'undefined' && ScrapTF.Crouton && typeof ScrapTF.Crouton.Add === 'function') {
+            ScrapTF.Crouton.Add(text);
+        }
+    }
+
+    // The site renders its own total as `span.bid-value.bp-txt`, but only the auction
+    // page drives it (ScrapTF.Auctions.ComputeBidTotal() runs under
+    // SellType === "viewauction" only). On the auction page we therefore leave the
+    // site's element alone; where there is no total we render one as plain text in the
+    // site's own panel. It carries only our marker class: `bid-value`/`bp-txt` add no
+    // styling of their own (they resolve to the panel's inherited 18px text), so plain
+    // text lands exactly where the site's own total would.
+    _createTotalReadout() {
+        const siteTotal = document.querySelector('span.bid-value.bp-txt');
+        if (siteTotal && getComputedStyle(siteTotal).display !== 'none') return;
+
+        const total = document.createElement('span');
+        total.className = UI_NODE_CLASS;
+        total.textContent = 'Total: 0 Keys, 0.00 Refined';
+        this._mount(total);
+
+        this.totalElement = total;
+    }
+
+    // The same arithmetic the site uses for its own total, but built from the currency
+    // values we know: on the deposit grid the site's data-item-value is 9 for every
+    // item, hats included, so it cannot be used there.
+    _updateTotal() {
+        if (!this.totalElement) return;
+
+        const keyScrap = Number(typeof ScrapTF !== 'undefined' ? ScrapTF.KeyPriceInScrap : 0) || 687;
+        let scrap = 0;
+        document.querySelectorAll('.selected-raffle-items .item').forEach(item => {
+            const defindex = item.dataset.defindex;
+            if (defindex === index.key) {
+                scrap += keyScrap;
+                return;
+            }
+            scrap += METAL_SCRAP_VALUE[defindex] || 0;
+        });
+
+        const keys = Math.floor(scrap / keyScrap);
+        const rest = scrap % keyScrap;
+        const refined = (Math.floor(rest / 9) + .11 * (rest % 9)).toFixed(2);
+        this.totalElement.textContent = `Total: ${keys} Keys, ${refined} Refined`;
+    }
+
+    // The site fires this when items move. On /inventory its own callback enables the
+    // withdraw button, so we chain onto it instead of replacing it.
+    _chainOnMove() {
+        if (typeof ScrapTF === 'undefined' || !ScrapTF.Raffles || this.wrappedOnMove) return;
+
+        const siteOnMove = ScrapTF.Raffles.onmove;
+        const self = this;
+        this.siteOnMove = siteOnMove;
+        this.wrappedOnMove = function (...args) {
+            if (typeof siteOnMove === 'function') siteOnMove.apply(this, args);
+            // Our readout is optional and runs inside the site's own item move - the move
+            // is what enables /inventory's withdraw button, so an error here must never
+            // propagate into the site's code. It is warned about, never swallowed.
+            try {
+                self._updateTotal();
+            } catch (e) {
+                console.warn('[ScrapAuctions+] total update failed:', e);
+            }
+        };
+        ScrapTF.Raffles.onmove = this.wrappedOnMove;
+    }
+
+    _clearMessage() {
+        if (!this.statusElement) return;
+        this.statusElement.textContent = '';
+        this.statusElement.classList.add('hidden');
     }
 
 
@@ -1010,41 +1207,148 @@ class SelectionUI {
         [...this.uiContainer.querySelectorAll('button, input')].forEach(e => {e.removeAttribute('disabled'); e.classList.remove('disabled')});
     }
 
+    // Resolves true once the item grid is there, false when it never shows up. Both
+    // timers are always cleared, so the interval can never leak.
     async _waitForInventoryLoad() {
-        return new Promise((resolve, reject) => {
+        const TIMEOUT = 15000;
+        const grid = this.config.grid;
+
+        return new Promise((resolve) => {
+            let settled = false;
             const interval = setInterval(checkForLoad, 300);
+            const timeout = setTimeout(() => finish(false), TIMEOUT);
+
+            function finish(loaded) {
+                if (settled) return;
+                settled = true;
+                clearInterval(interval);
+                clearTimeout(timeout);
+                if (loaded) console.log(`Inventory was loaded successfully!`);
+                resolve(loaded);
+            }
 
             function checkForLoad() {
-                const TARGET_INDICATOR = document.querySelector(SELECTORS.TARGET_INDICATOR);
-                if (!TARGET_INDICATOR || TARGET_INDICATOR.querySelector('p') || TARGET_INDICATOR.querySelector('h4')) return;
-                clearInterval(interval);
-                console.log(`Inventory was loaded successfully!`);
-                resolve();
+                const target = document.querySelector(grid);
+                if (!target || target.querySelector('p') || target.querySelector('h4')) return;
+                finish(true);
             }
         })
     }
 
     _getMaxCurrencies() {
-        this.maxCurrencies = this.inventoryController.getMaxCurrencies();
+        // The counts have to include what is already selected, otherwise the maximum
+        // shrinks under the user's feet every time they add something.
+        this.maxCurrencies = this.inventoryController.getTotalCurrencies();
+    }
+
+    // The amounts the user typed. An unusable value comes back as an `error`, never as
+    // a silently coerced number.
+    _readAmounts() {
+        const inputs = [...this.uiContainer.querySelectorAll('input')];
+        const rawKeys = inputs[0].value.trim();
+        const rawRefined = inputs[1].value.trim();
+        const keys = rawKeys === '' ? 0 : Number(rawKeys);
+        const refined = rawRefined === '' ? 0 : Number(rawRefined);
+
+        if (rawKeys !== '' && (!Number.isFinite(keys) || keys < 0)) {
+            return { error: 'Keys must be a positive number.', field: 'keys' };
+        }
+        if (rawKeys !== '' && !Number.isInteger(keys)) {
+            return { error: 'Keys must be a whole number.', field: 'keys' };
+        }
+        if (rawRefined !== '' && (!Number.isFinite(refined) || refined < 0)) {
+            return { error: 'Ref must be a positive number.', field: 'ref' };
+        }
+
+        return { keys, refined };
+    }
+
+    // Compares the typed amounts with what is actually achievable. Anything that
+    // cannot be satisfied is reported instead of being silently replaced by a
+    // different number.
+    _checkAmounts(keys, refined) {
+        const problems = [];
+        let effectiveKeys = keys;
+        let effectiveRefined = refined;
+
+        if (keys > this.maxCurrencies.keys) {
+            effectiveKeys = this.maxCurrencies.keys;
+            problems.push({
+                field: 'keys',
+                kind: 'clamp',
+                text: `You only have ${effectiveKeys} key(s) - the request was reduced to that.`
+            });
+        }
+
+        const maxRefined = MetalConverter.getFloatValue(this.maxCurrencies);
+        if (refined > maxRefined) {
+            effectiveRefined = maxRefined;
+            problems.push({
+                field: 'ref',
+                kind: 'clamp',
+                text: `You only have ${maxRefined.toFixed(2)} ref of metal - the request was reduced to that.`
+            });
+        }
+
+        const plan = this.inventoryController.previewMetals(effectiveRefined);
+        if (!plan.exact) {
+            const closest = MetalConverter.toRef(plan.totalScrap);
+            problems.push({
+                field: 'ref',
+                kind: 'compose',
+                text: plan.totalScrap === 0
+                    ? `nothing of that size can be made from your metal - the smallest piece you have is ${MetalConverter.toRef(plan.smallestScrap).toFixed(2)} ref.`
+                    : `${effectiveRefined} ref cannot be composed exactly - only ${closest.toFixed(2)} ref can be made from your metal.`
+            });
+        }
+
+        return { keys: effectiveKeys, refined: effectiveRefined, problems };
+    }
+
+    _inputFor(field) {
+        return this.uiContainer.querySelector(field === 'ref' ? '.ref-input' : '.keys-input');
     }
 
     _setupInputsHandlers() {
-        const keysInput = this.uiContainer.querySelector('.keys-input');
-        const refInput = this.uiContainer.querySelector('.ref-input');
-
-        keysInput.addEventListener('change', (e) => {
-            if (e.target.value > this.maxCurrencies.keys) {
-                HTMLController.pulse(e.target, defStyle);
-                e.target.value = this.maxCurrencies.keys
+        const recheck = (e) => {
+            const amounts = this._readAmounts();
+            if (amounts.error) {
+                HTMLController.pulse(this._inputFor(amounts.field), defStyle);
+                this._showMessage(amounts.error);
+                return;
             }
-        })
 
-        refInput.addEventListener('change', (e) => {
-            if (e.target.value > this.maxCurrencies.ref) {
-                HTMLController.pulse(e.target, defStyle);
-                e.target.value = MetalConverter.getFloatValue(this.maxCurrencies)
+            const { problems } = this._checkAmounts(amounts.keys, amounts.refined);
+            const problem = problems.find(p => p.field === e.target.dataset.role) || problems[0];
+            if (!problem) {
+                this._clearMessage();
+                return;
             }
-        })
+            HTMLController.pulse(this._inputFor(problem.field), defStyle);
+            this._showMessage(problem.text);
+        };
+
+        this.uiContainer.querySelector('.keys-input').addEventListener('change', recheck);
+        this.uiContainer.querySelector('.ref-input').addEventListener('change', recheck);
+    }
+
+    // Says what was actually added when it is less than what was asked for.
+    _reportSelection(result, requested, problems = []) {
+        const notes = problems.map(problem => problem.text);
+        // A composition problem already explains a metal shortfall.
+        const composeReported = problems.some(problem => problem.kind === 'compose');
+
+        if (result.selectedKeys < requested.keys) {
+            notes.push(`only ${result.selectedKeys} of the ${requested.keys} key(s) were available`);
+        }
+        if (!composeReported && result.metals.totalScrap < result.metals.requested) {
+            const selected = MetalConverter.toRef(result.metals.totalScrap);
+            const wanted = MetalConverter.toRef(result.metals.requested);
+            notes.push(`only ${selected.toFixed(2)} of the ${wanted.toFixed(2)} ref could be composed`);
+        }
+        if (notes.length === 0) return;
+
+        this._showMessage(notes.join(' '));
     }
 
     _createButtons() {
@@ -1062,15 +1366,37 @@ class SelectionUI {
         button.innerText = 'Add';
         button.className = 'btn btn-success btn-primary';
         button.addEventListener('click', () => {
-            const inputs = this.uiContainer.querySelectorAll('input');
-            const keys = Number(inputs[0].value) || 0;
-            const refined = Number(inputs[1].value) || 0;
-            if (keys === 0 && refined === 0) {
-                [...inputs].forEach(e => HTMLController.pulse(e, defStyle));
+            this._clearMessage();
+
+            if (!this.inventoryController) {
+                // The item grid has not shown up yet.
+                this._showMessage('Still waiting for the item grid. Open the panel and try again.');
                 return;
-            } else {
-                this.inventoryController.select({keys, refined})
             }
+
+            const amounts = this._readAmounts();
+            if (amounts.error) {
+                HTMLController.pulse(this._inputFor(amounts.field), defStyle);
+                this._showMessage(amounts.error);
+                return;
+            }
+            if (amounts.keys === 0 && amounts.refined === 0) {
+                [...this.uiContainer.querySelectorAll('input')].forEach(e => HTMLController.pulse(e, defStyle));
+                this._showMessage('Enter how many keys and how much metal to add.');
+                return;
+            }
+
+            const { keys, refined, problems } = this._checkAmounts(amounts.keys, amounts.refined);
+            if (problems.length > 0) {
+                HTMLController.pulse(this._inputFor(problems[0].field), defStyle);
+            }
+
+            const result = this.inventoryController.select({ keys, refined });
+            // The counts have to follow the selection, and the fields are cleared so the
+            // next Add starts from a known state.
+            this._getMaxCurrencies();
+            this._clearInputs();
+            this._reportSelection(result, { keys, refined }, problems);
         });
 
         ///////Additionaly we (yes, WE) want it to be pressed on Enter click
@@ -1083,43 +1409,116 @@ class SelectionUI {
         button.innerText = 'Clear';
         button.className = 'btn btn-embossed btn-primary';
         button.addEventListener('click', () => {
-            [...this.uiContainer.children].forEach(e => {e.value = ''});
+            this._clearInputs();
             this.inventoryController.clearSelection()
         })
         return button
     }
 
+    _clearInputs() {
+        [...this.uiContainer.querySelectorAll('input')].forEach(input => { input.value = ''; });
+    }
+
     _createKeyboardListener(key, button) {
-        window.addEventListener('keyup', (e) => {
+        const handler = (e) => {
             if (e.key !== key) return;
+            // Only Enter inside our own currency inputs may trigger Add. A global
+            // listener would hijack the auction title, the description and the comment
+            // box.
+            const inputs = [...this.uiContainer.querySelectorAll('input')];
+            if (!inputs.includes(e.target)) return;
             button.click();
-        })
+        };
+        window.addEventListener('keyup', handler);
+        this.keyboardHandler = handler;
+    }
+
+    // Removes what we registered outside of our own DOM, so a re-init does not leave a
+    // second listener behind.
+    _teardown() {
+        this._clearInventoryWatcher();
+        if (this.wrappedOnMove) {
+            if (typeof ScrapTF !== 'undefined' && ScrapTF.Raffles) {
+                ScrapTF.Raffles.onmove = this.siteOnMove;
+            }
+            this.wrappedOnMove = null;
+            this.siteOnMove = null;
+        }
+        if (!this.keyboardHandler) return;
+        window.removeEventListener('keyup', this.keyboardHandler);
+        this.keyboardHandler = null;
     }
 }
 
 
 class InventoryController {
-    constructor(inventoryHTML) {
-        this.invHTML = inventoryHTML;
+    constructor(config) {
+        this.config = config;
         this.items = this.updateItems();
         this.maxCurrencies = this.getMaxCurrencies();
     }
 
+    // The site's own limit for how many items may be selected at once. It differs per
+    // page (200 on an auction, 10 on the deposit page, ...), so we read it from the page
+    // and only fall back to the configured value when it is not available.
+    get selectionCap() {
+        const siteCap = Number(typeof ScrapTF !== 'undefined' ? ScrapTF.User?.MaxReverse : 0);
+        if (Number.isFinite(siteCap) && siteCap > 0) return siteCap;
+        return this.config.maxItems;
+    }
+
+    get selectedCount() {
+        return document.querySelectorAll('.selected-raffle-items .item').length;
+    }
+
     select(currency) {
         const {keys, refined} = currency;
-        this._selectKeys(keys);
-        this._selectRefined(refined);
-        this.updateItems()
+        const selectedKeys = this._selectKeys(keys);
+        const metals = this._selectRefined(refined);
+        this.updateItems();
+        return { selectedKeys, metals };
+    }
+
+    // Currency the user still owns: what is left in the grid plus what is already
+    // selected. The clamp has to offer this, otherwise the maximum shrinks under the
+    // user's feet every time they add something.
+    getTotalCurrencies() {
+        const currencies = this.getMaxCurrencies();
+        const selected = [...document.querySelectorAll('.selected-raffle-items .item')];
+        selected.forEach(i => {
+            switch (i.dataset.defindex) {
+                case index.key: currencies.keys++; break;
+                case index.ref: currencies.ref++; break;
+                case index.rec: currencies.rec++; break;
+                case index.scrap: currencies.scrap++; break;
+                default: break;
+            }
+        });
+        return currencies;
+    }
+
+    // Which metal pieces would be taken for the requested amount. Metal comes in whole
+    // pieces, so a request that is not a whole number of scrap can never be composed
+    // exactly - and the greedy pick may still come up short.
+    previewMetals(refined) {
+        return this._composeMetals(refined);
     }
 
     updateItems() {
-        this.items = [...document.querySelectorAll('#user-bp-440 .item')].filter(i => !i.querySelector('.filtered-label')).map(i => {
-            return {
-                element: i,
-                defindex: i.dataset.defindex,
-                value: i.dataset.defindex === index.ref ? 9 : i.dataset.defindex === index.rec ? 3 : 1
-            }
-        });
+        // Only currency is selectable through this feature. A key is counted, never
+        // valued; the metals carry their scrap denomination. Everything else (weapons,
+        // hats, crates, ...) is left out entirely, so it can never be picked to make up
+        // a ref amount.
+        this.items = [...document.querySelectorAll(`${this.config.grid} .item`)]
+            .filter(i => !i.querySelector('.filtered-label'))
+            .filter(i => i.dataset.defindex === index.key || Object.hasOwn(METAL_SCRAP_VALUE, i.dataset.defindex))
+            .map(i => {
+                return {
+                    element: i,
+                    defindex: i.dataset.defindex,
+                    value: METAL_SCRAP_VALUE[i.dataset.defindex] ?? 0
+                }
+            });
         return this.items;
     }
 
@@ -1158,39 +1557,65 @@ class InventoryController {
 
     _selectKeys(keys) {
         const keysElem = this.items.filter(i => i.defindex === index.key);
-        const selectAmount = keys <= this.maxCurrencies.keys ? keys : this.maxCurrencies.keys;
+        // Never select more than the page allows at once, and never more keys than
+        // are actually left in the grid.
+        const budget = Math.max(0, this.selectionCap - this.selectedCount);
+        const selectAmount = Math.min(keys, keysElem.length, budget);
+        let selected = 0;
 
         for (let i = 0; i < selectAmount; i++) {
             const e = keysElem[i];
-            if (!e) return;
-            e.element.click()
+            if (!e) break;
+            e.element.click();
+            selected++;
         }
 
         this.updateItems();
+        return selected;
     }
 
-    _selectRefined(refined) {
-        let remaining = MetalConverter.toScrapFromString(refined);
-        let result = {
-            selected: [],
-            totalScrap: 0
-        }
-        const items = this.items.sort((a,b) => b.value - a.value).filter(item => item.defindex !== index.key);
+    // Works out which metal pieces would be taken for the requested amount.
+    _composeMetals(refined) {
+        const rawScrap = MetalConverter.toScrapFromString(refined);
+        // A request that is not a whole number of scrap can never be composed exactly.
+        const wholeScrap = Math.abs(rawScrap - Math.round(rawScrap)) < 1e-9;
+        let remaining = wholeScrap ? Math.round(rawScrap) : Math.floor(rawScrap);
+        const requested = remaining;
+        const chosen = [];
+
+        const items = [...this.items]
+            .filter(item => item.value > 0)
+            .sort((a, b) => b.value - a.value);
 
         for (const item of items) {
+            if (remaining <= 0) break;
             if (item.value <= remaining) {
-                console.log(`Still got ${remaining} scrap; Processing ${item.value} scrap item`)
-                result.selected.push(item);
-                result.totalScrap += item.value;
+                chosen.push(item);
                 remaining -= item.value;
-                if (remaining <= 0) {
-                    result.isExact = true;
-                    break;
-                }
             }
         }
 
-        result.selected.forEach(i => i.element.click())
+        return {
+            chosen,
+            requested,
+            smallestScrap: items.length ? items[items.length - 1].value : 0,
+            totalScrap: chosen.reduce((sum, item) => sum + item.value, 0),
+            exact: wholeScrap && remaining <= 0
+        };
+    }
+
+    _selectRefined(refined) {
+        const plan = this._composeMetals(refined);
+        let budget = Math.max(0, this.selectionCap - this.selectedCount);
+        const chosen = plan.chosen.slice(0, budget);
+
+        chosen.forEach(i => i.element.click());
+
+        return {
+            requested: plan.requested,
+            totalScrap: chosen.reduce((sum, item) => sum + item.value, 0),
+            exact: plan.exact && chosen.length === plan.chosen.length
+        };
     }
 }
 
@@ -1250,19 +1675,45 @@ class MetalConverter {
 
 class App {
     init() {
-        const patterns = {
-            auctionsList: /^https:\/\/scrap\.tf\/auctions(?:\/\d+)?\/?(?:\?.*)?$/
-        };
+        const path = this._currentPath();
+        const auctionMatch = path.match(/^\/auctions(?:\/([^/]+))?$/);
 
-        const currentUrl = window.location.href;
-
-        if (patterns.auctionsList.test(currentUrl)) {
-            console.log('Initializing auctions page');
-            this.initAuctionsPage();
-        } else {
-            console.log('Initializing specific auction page');
-            this.initSpecificAuctionView();
+        if (auctionMatch) {
+            const segment = auctionMatch[1];
+            // /auctions and /auctions/<page number> are the list, /auctions/<id> is a
+            // single auction. The remaining /auctions/* pages have no item grid.
+            if (!segment || /^\d+$/.test(segment)) {
+                console.log('Initializing auctions page');
+                this.initAuctionsPage();
+                return;
+            }
+            if (!AUCTION_SUBPAGES.includes(segment.toLowerCase())) {
+                console.log('Initializing specific auction page');
+                this.initSpecificAuctionView();
+                return;
+            }
+            console.log(`[ScrapAuctions+] Nothing to do on ${path}`);
+            return;
         }
+
+        if (path === '/inventory') {
+            console.log('Initializing inventory page');
+            this.initInventoryView();
+            return;
+        }
+
+        if (path === '/deposit') {
+            console.log('Initializing deposit page');
+            this.initDepositView();
+            return;
+        }
+
+        console.log(`[ScrapAuctions+] Nothing to do on ${path}`);
+    }
+
+    _currentPath() {
+        const path = window.location.pathname.replace(/\/+$/, '');
+        return path === '' ? '/' : path;
     }
 
     initAuctionsPage() {
@@ -1279,7 +1730,15 @@ class App {
 
     initSpecificAuctionView() {
         this.initSpecificItemsUI();
-        new SelectionUI().init();
+        new SelectionUI(PAGE_CONFIGS.auction).init();
+    }
+
+    initInventoryView() {
+        new SelectionUI(PAGE_CONFIGS.inventory).init();
+    }
+
+    initDepositView() {
+        new SelectionUI(PAGE_CONFIGS.deposit).init();
     }
 
     initLogger() {
